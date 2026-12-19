@@ -864,6 +864,16 @@ async function run() {
     error: '',
     error_network: '',
     last_error: 'TCP upstream reset fixture',
+    network: 'both',
+    udp_timeout: 0,
+    tcp_half_closed: 3,
+    tcp_half_close_expired: 7,
+    tcp_dial_failures: 4,
+    tcp_limit_hits: 2,
+    tcp_stream_errors: 8,
+    last_tcp_stream_side: 'target',
+    last_tcp_stream_reason: 'reset',
+    last_tcp_stream_at: '2026-11-05T01:02:00Z',
     last_error_at: '2026-11-05T01:00:00Z',
     last_recovery_at: '2026-11-05T01:01:00Z',
     last_error_network: 'tcp',
@@ -882,6 +892,8 @@ async function run() {
   assert.doesNotMatch(await page.locator('#rules-body .runtime').textContent(), /当前错误/);
   assert.doesNotMatch(await page.locator('#rules-body .runtime-state').getAttribute('class'), /bad|has-error/);
   assert.match(await page.locator('#rules-body .rule-history').textContent(), /已恢复/);
+  assert.match(await page.locator('#rules-body .runtime').textContent(), /半关闭 3.*回收 7.*拨号失败 4.*限流拒绝 2.*传输异常 8.*目标侧连接重置/);
+  assert.match(await page.locator('#rules-body .limit-list').textContent(), /UDP 空闲 60 秒/);
   report.ruleRecoveredHistory = 'passed';
 
   ruleHistoryPayload = [{

@@ -671,6 +671,14 @@
       max_connections: numberOrNull(rule.max_connections) || 0,
       udp_timeout: numberOrNull(rule.udp_timeout) || 0,
       active_connections: numberOrNull(rule.active_connections) || 0,
+      tcp_half_closed: numberOrNull(rule.tcp_half_closed) || 0,
+      tcp_half_close_expired: numberOrNull(rule.tcp_half_close_expired) || 0,
+      tcp_dial_failures: numberOrNull(rule.tcp_dial_failures) || 0,
+      tcp_limit_hits: numberOrNull(rule.tcp_limit_hits) || 0,
+      tcp_stream_errors: numberOrNull(rule.tcp_stream_errors) || 0,
+      last_tcp_stream_side: rule.last_tcp_stream_side,
+      last_tcp_stream_reason: rule.last_tcp_stream_reason,
+      last_tcp_stream_at: rule.last_tcp_stream_at,
       effective_max_connections: numberOrNull(rule.effective_max_connections),
       bytes_in: numberOrNull(rule.bytes_in) || 0,
       bytes_out: numberOrNull(rule.bytes_out) || 0,
@@ -773,7 +781,7 @@
     wrapper.append(createElement(
       "span",
       "",
-      rule.network === "tcp" ? "UDP 未启用" : `UDP 空闲 ${formatNumber(rule.udp_timeout)} 秒`,
+      rule.network === "tcp" ? "UDP 未启用" : `UDP 空闲 ${formatNumber(rule.udp_timeout || 60)} 秒`,
     ));
     return wrapper;
   }
@@ -1009,6 +1017,26 @@
       ? `会话 ${formatNumber(rule.udp_sessions)} · ↑ ${formatBytes(rule.bytes_in)} · ↓ ${formatBytes(rule.bytes_out)}`
       : `连接 ${formatNumber(rule.active_connections)} · ↑ ${formatBytes(rule.bytes_in)} · ↓ ${formatBytes(rule.bytes_out)}`;
     wrapper.append(createElement("small", "", traffic));
+    if (rule.network !== "udp") {
+      const stats = [
+        ["半关闭", rule.tcp_half_closed],
+        ["回收", rule.tcp_half_close_expired],
+        ["拨号失败", rule.tcp_dial_failures],
+        ["限流拒绝", rule.tcp_limit_hits],
+        ["传输异常", rule.tcp_stream_errors],
+      ].filter(([, value]) => value > 0);
+      if (stats.length) {
+        const detail = createElement("small", "", `TCP · ${stats.map(([name, n]) => `${name} ${formatNumber(n)}`).join(" · ")}`);
+        detail.title = "半关闭是当前连接数，其余为本次规则运行期间的累计次数。单条连接异常不代表节点离线。";
+        wrapper.append(detail);
+      }
+      if (rule.tcp_stream_errors && rule.last_tcp_stream_at) {
+        const side = rule.last_tcp_stream_side === "client" ? "客户端侧"
+          : rule.last_tcp_stream_side === "target" ? "目标侧" : "方向未知";
+        const reason = { reset: "连接重置", timeout: "读写超时", broken_pipe: "写入中断" }[rule.last_tcp_stream_reason] || "读写异常";
+        wrapper.append(createElement("small", "", `最近传输异常 · ${formatRuleEventTime(rule.last_tcp_stream_at)} · ${side}${reason}`));
+      }
+    }
     if (hasCurrentError) {
       const current = createElement("div", "rule-current-error");
       current.append(createElement(
@@ -1547,7 +1575,7 @@
     byId("rule-target").value = rule ? rule.target : "";
     byId("rule-cidrs").value = rule ? rule.allowed_cidrs.join("\n") : "";
     byId("rule-max-connections").value = rule ? String(rule.max_connections) : String(DEFAULT_MAX_CONNECTIONS);
-    byId("rule-udp-timeout").value = rule ? String(rule.udp_timeout) : "60";
+    byId("rule-udp-timeout").value = String(rule?.udp_timeout || 60);
     const network = rule ? rule.network : "both";
     const networkInput = $(`input[name="rule-network"][value="${network}"]`, elements.ruleForm);
     if (networkInput) networkInput.checked = true;

@@ -77,7 +77,7 @@ func TestTCPFailureClearsAfterUpstreamRecovery(t *testing.T) {
 		return len(snapshot) == 1 && snapshot[0].Error == "" && snapshot[0].LastRecoveryAt != ""
 	})
 	recovered := manager.Snapshot()[0]
-	if recovered.LastError != failed.LastError ||
+	if recovered.TCPDialFailures != 1 || recovered.LastError != failed.LastError ||
 		recovered.LastErrorAt != failed.LastErrorAt ||
 		recovered.LastErrorNetwork != "tcp" {
 		t.Fatalf("TCP recovery lost error history: before=%+v after=%+v", failed, recovered)

@@ -302,7 +302,7 @@ func TestTCPConnectionLimitAndChangedRuleClosure(t *testing.T) {
 	}
 	waitFor(t, time.Second, "limit error snapshot", func() bool {
 		snapshot := manager.Snapshot()
-		return len(snapshot) == 1 && strings.Contains(snapshot[0].Error, "connection limit")
+		return len(snapshot) == 1 && snapshot[0].TCPLimitHits == 1 && strings.Contains(snapshot[0].Error, "connection limit")
 	})
 
 	changed := rule

@@ -203,7 +203,6 @@ func (e *udpEndpoint) forwardDatagram(packet udpPacket, payload []byte) {
 			e.runtime.setUDPError(formatUDPTargetError("dial", err))
 			return
 		}
-		now := time.Now().UnixNano()
 		session = &udpSession{
 			runtime:  e.runtime,
 			endpoint: e,
@@ -214,13 +213,13 @@ func (e *udpEndpoint) forwardDatagram(packet udpPacket, payload []byte) {
 			family:   packet.pktinfoFamily,
 			conn:     conn,
 		}
-		session.lastSeen.Store(now)
+		session.lastSeen.Store(int64(time.Since(sessionEpoch)))
 		e.sessions[key] = session
 		e.runtime.udpSessions.Store(int64(len(e.sessions)))
 		e.sessionWG.Add(1)
 		go e.receiveSession(session)
 	} else {
-		session.lastSeen.Store(time.Now().UnixNano())
+		session.lastSeen.Store(int64(time.Since(sessionEpoch)))
 	}
 	e.mu.Unlock()
 
@@ -231,7 +230,7 @@ func (e *udpEndpoint) forwardDatagram(packet udpPacket, payload []byte) {
 		return
 	}
 	e.runtime.bytesIn.Add(uint64(len(payload)))
-	session.lastSeen.Store(time.Now().UnixNano())
+	session.lastSeen.Store(int64(time.Since(sessionEpoch)))
 }
 
 func (e *udpEndpoint) receiveSession(session *udpSession) {
@@ -250,7 +249,7 @@ func (e *udpEndpoint) receiveSession(session *udpSession) {
 			}
 			return
 		}
-		session.lastSeen.Store(time.Now().UnixNano())
+		session.lastSeen.Store(int64(time.Since(sessionEpoch)))
 		e.runtime.udpTargetReplied()
 
 		err = e.writeDatagram(buffer[:n], session)
@@ -309,7 +308,7 @@ func (e *udpEndpoint) cleanupLoop(cleanupStop <-chan struct{}) {
 	for {
 		select {
 		case now := <-ticker.C:
-			cutoff := now.Add(-timeout).UnixNano()
+			cutoff := int64(now.Sub(sessionEpoch) - timeout)
 			e.mu.Lock()
 			var expired []*udpSession
 			for key, session := range e.sessions {

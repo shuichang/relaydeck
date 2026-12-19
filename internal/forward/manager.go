@@ -34,6 +34,9 @@ const (
 // ErrClosed is returned when Apply is called after Close.
 var ErrClosed = errors.New("forward manager is closed")
 
+// Keep session ages independent of wall-clock corrections on the host.
+var sessionEpoch = time.Now()
+
 // Snapshot is the configured rule merged with its current runtime state.
 type Snapshot struct {
 	config.Rule
@@ -45,6 +48,14 @@ type Snapshot struct {
 	LastRecoveryAt          string `json:"last_recovery_at"`
 	LastErrorNetwork        string `json:"last_error_network"`
 	ActiveConnections       int64  `json:"active_connections"`
+	TCPHalfClosed           int64  `json:"tcp_half_closed"`
+	TCPHalfCloseExpired     uint64 `json:"tcp_half_close_expired"`
+	TCPDialFailures         uint64 `json:"tcp_dial_failures"`
+	TCPLimitHits            uint64 `json:"tcp_limit_hits"`
+	TCPStreamErrors         uint64 `json:"tcp_stream_errors"`
+	LastTCPStreamSide       string `json:"last_tcp_stream_side,omitempty"`
+	LastTCPStreamReason     string `json:"last_tcp_stream_reason,omitempty"`
+	LastTCPStreamAt         string `json:"last_tcp_stream_at,omitempty"`
 	BytesIn                 uint64 `json:"bytes_in"`
 	BytesOut                uint64 `json:"bytes_out"`
 	UDPSessions             int64  `json:"udp_sessions"`
@@ -114,15 +125,23 @@ type runtime struct {
 	tcp *tcpEndpoint
 	udp *udpEndpoint
 
-	activeConnections atomic.Int64
-	bytesIn           atomic.Uint64
-	bytesOut          atomic.Uint64
-	udpSessions       atomic.Int64
+	activeConnections   atomic.Int64
+	tcpHalfClosed       atomic.Int64
+	tcpHalfCloseExpired atomic.Uint64
+	tcpDialFailures     atomic.Uint64
+	tcpLimitHits        atomic.Uint64
+	bytesIn             atomic.Uint64
+	bytesOut            atomic.Uint64
+	udpSessions         atomic.Int64
 
-	errMu          sync.RWMutex
-	errorSequence  atomic.Uint64
-	tcpRecoverable atomic.Bool
-	udpRecoverable atomic.Bool
+	errMu               sync.RWMutex
+	tcpStreamErrors     uint64
+	lastTCPStreamSide   string
+	lastTCPStreamReason string
+	lastTCPStreamAt     time.Time
+	errorSequence       atomic.Uint64
+	tcpRecoverable      atomic.Bool
+	udpRecoverable      atomic.Bool
 	// A success marks every error sequence up to its observation as covered.
 	// This prevents an older write that loses the lock race from resurfacing
 	// after recovery.
@@ -524,10 +543,18 @@ func (rt *runtime) running() bool {
 func (rt *runtime) fillSnapshot(snapshot *Snapshot) {
 	snapshot.Running = rt.running()
 	snapshot.ActiveConnections = rt.activeConnections.Load()
+	snapshot.TCPHalfClosed = rt.tcpHalfClosed.Load()
+	snapshot.TCPHalfCloseExpired = rt.tcpHalfCloseExpired.Load()
+	snapshot.TCPDialFailures = rt.tcpDialFailures.Load()
+	snapshot.TCPLimitHits = rt.tcpLimitHits.Load()
 	snapshot.BytesIn = rt.bytesIn.Load()
 	snapshot.BytesOut = rt.bytesOut.Load()
 	snapshot.UDPSessions = rt.udpSessions.Load()
 	rt.errMu.RLock()
+	snapshot.TCPStreamErrors = rt.tcpStreamErrors
+	snapshot.LastTCPStreamSide = rt.lastTCPStreamSide
+	snapshot.LastTCPStreamReason = rt.lastTCPStreamReason
+	snapshot.LastTCPStreamAt = formatErrorTime(rt.lastTCPStreamAt)
 	snapshot.Error, snapshot.ErrorNetwork = rt.latestUnresolvedErrorLocked()
 	snapshot.LastError = rt.errorHistory.text
 	snapshot.LastErrorAt = formatErrorTime(rt.errorHistory.at)
@@ -711,10 +738,17 @@ func (rt *runtime) copyErrorHistoryFrom(old *runtime) {
 }
 
 func (rt *runtime) copyStatsFrom(old *runtime) {
+	rt.tcpHalfCloseExpired.Store(old.tcpHalfCloseExpired.Load())
+	rt.tcpDialFailures.Store(old.tcpDialFailures.Load())
+	rt.tcpLimitHits.Store(old.tcpLimitHits.Load())
 	rt.bytesIn.Store(old.bytesIn.Load())
 	rt.bytesOut.Store(old.bytesOut.Load())
 	old.errMu.RLock()
 	rt.errMu.Lock()
+	rt.tcpStreamErrors = old.tcpStreamErrors
+	rt.lastTCPStreamSide = old.lastTCPStreamSide
+	rt.lastTCPStreamReason = old.lastTCPStreamReason
+	rt.lastTCPStreamAt = old.lastTCPStreamAt
 	rt.tcpErrors = old.tcpErrors
 	rt.udpErrors = old.udpErrors
 	rt.ruleError = old.ruleError

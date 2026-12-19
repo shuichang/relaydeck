@@ -9,14 +9,20 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
+var tcpKeepAlive = net.KeepAliveConfig{
+	Enable: true, Idle: 15 * time.Second, Interval: 10 * time.Second, Count: 6,
+}
+
 type tcpEndpoint struct {
-	runtime  *runtime
-	listener *net.TCPListener
-	ctx      context.Context
-	cancel   context.CancelFunc
+	runtime       *runtime
+	listener      *net.TCPListener
+	ctx           context.Context
+	cancel        context.CancelFunc
+	halfCloseIdle time.Duration
 
 	stopOnce sync.Once
 	done     chan struct{}
@@ -51,12 +57,13 @@ func newTCPEndpoint(rt *runtime) (*tcpEndpoint, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &tcpEndpoint{
-		runtime:  rt,
-		listener: listener,
-		ctx:      ctx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		conns:    make(map[*net.TCPConn]struct{}),
+		runtime:       rt,
+		listener:      listener,
+		ctx:           ctx,
+		cancel:        cancel,
+		halfCloseIdle: 5 * time.Minute,
+		done:          make(chan struct{}),
+		conns:         make(map[*net.TCPConn]struct{}),
 	}, nil
 }
 
@@ -137,8 +144,13 @@ func (e *tcpEndpoint) admit(conn *net.TCPConn) bool {
 	}
 
 	e.mu.Lock()
-	if e.closing || e.active >= e.runtime.spec.maxConns {
+	if e.closing {
 		e.mu.Unlock()
+		return false
+	}
+	if e.active >= e.runtime.spec.maxConns {
+		e.mu.Unlock()
+		e.runtime.tcpLimitHits.Add(1)
 		e.runtime.setTCPError(fmt.Errorf("connection limit reached (%d)", e.runtime.spec.maxConns))
 		return false
 	}
@@ -163,13 +175,15 @@ func (e *tcpEndpoint) handle(client *net.TCPConn) {
 		e.connWG.Done()
 	}()
 
-	dialer := net.Dialer{
-		Timeout:   targetDialTimeout,
-		KeepAlive: 30 * time.Second,
-	}
+	_ = client.SetKeepAliveConfig(tcpKeepAlive)
+	dialer := net.Dialer{Timeout: targetDialTimeout, KeepAliveConfig: tcpKeepAlive}
 	network := e.runtime.spec.target.network("tcp")
 	upstream, err := dialer.DialContext(e.ctx, network, e.runtime.spec.target.String())
 	if err != nil {
+		if e.ctx.Err() != nil {
+			return
+		}
+		e.runtime.tcpDialFailures.Add(1)
 		e.runtime.setTCPError(fmt.Errorf("dial target: %w", err))
 		return
 	}
@@ -182,59 +196,126 @@ func (e *tcpEndpoint) handle(client *net.TCPConn) {
 	defer upstreamTCP.Close()
 	e.runtime.tcpUpstreamEstablished()
 
-	proxyTCP(e.ctx, e.runtime, client, upstreamTCP)
+	proxyTCP(e.ctx, e.runtime, client, upstreamTCP, e.halfCloseIdle)
 }
 
 type copyResult struct {
-	err error
+	toTarget bool
+	err      error
 }
 
-func proxyTCP(ctx context.Context, rt *runtime, client, upstream *net.TCPConn) {
-	stopCancelClose := context.AfterFunc(ctx, func() {
+func proxyTCP(ctx context.Context, rt *runtime, client, upstream *net.TCPConn, idle time.Duration) {
+	closeBoth := func() {
 		_ = client.Close()
 		_ = upstream.Close()
-	})
+	}
+	stopCancelClose := context.AfterFunc(ctx, closeBoth)
 	defer stopCancelClose()
 
 	results := make(chan copyResult, 2)
-	go copyTCPHalf(&rt.bytesIn, results, upstream, client)
-	go copyTCPHalf(&rt.bytesOut, results, client, upstream)
+	var lastProgress atomic.Int64
+	go copyTCPHalf(&rt.bytesIn, results, upstream, client, true, &lastProgress)
+	go copyTCPHalf(&rt.bytesOut, results, client, upstream, false, &lastProgress)
 
 	first := <-results
-	if meaningfulCopyError(first.err) {
-		_ = client.Close()
-		_ = upstream.Close()
+	if first.err != nil || ctx.Err() != nil {
+		if ctx.Err() == nil {
+			rt.recordStreamError(first)
+		}
+		closeBoth()
+		<-results
+		return
 	}
-	second := <-results
-	if meaningfulCopyError(second.err) {
-		_ = client.Close()
-		_ = upstream.Close()
+
+	// FIN only ends one direction. Keep draining the other while data moves.
+	// Never start an idle timer for an ordinary full-duplex TCP connection.
+	rt.tcpHalfClosed.Add(1)
+	defer rt.tcpHalfClosed.Add(-1)
+	lastProgress.Store(int64(time.Since(sessionEpoch)))
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
+	for {
+		select {
+		case second := <-results:
+			if ctx.Err() == nil {
+				rt.recordStreamError(second)
+			}
+			return
+		case <-timer.C:
+			if remaining := idle - (time.Since(sessionEpoch) - time.Duration(lastProgress.Load())); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			if ctx.Err() == nil {
+				rt.tcpHalfCloseExpired.Add(1)
+			}
+			closeBoth()
+			<-results
+			return
+		}
 	}
 }
 
+// A reset of one stream does not imply the listener or target is down.
+// Retain only the socket side and failure class, never client addresses.
+func (rt *runtime) recordStreamError(result copyResult) {
+	if !meaningfulCopyError(result.err) {
+		return
+	}
+	side := "unknown"
+	var op *net.OpError
+	if errors.As(result.err, &op) && (op.Op == "read" || op.Op == "write") {
+		side = "client"
+		if (op.Op == "write") == result.toTarget {
+			side = "target"
+		}
+	}
+	reason := "io"
+	var netErr net.Error
+	switch {
+	case errors.As(result.err, &netErr) && netErr.Timeout():
+		reason = "timeout"
+	case errors.Is(result.err, syscall.ECONNRESET):
+		reason = "reset"
+	case errors.Is(result.err, syscall.EPIPE):
+		reason = "broken_pipe"
+	}
+	rt.errMu.Lock()
+	rt.tcpStreamErrors++
+	rt.lastTCPStreamSide, rt.lastTCPStreamReason = side, reason
+	rt.lastTCPStreamAt = time.Now().UTC()
+	rt.errMu.Unlock()
+}
+
 type countingTCPWriter struct {
-	conn    *net.TCPConn
-	counter *atomic.Uint64
+	conn         *net.TCPConn
+	counter      *atomic.Uint64
+	lastProgress *atomic.Int64
 }
 
 func (w countingTCPWriter) Write(payload []byte) (int, error) {
 	n, err := w.conn.Write(payload)
 	if n > 0 {
 		w.counter.Add(uint64(n))
+		if w.lastProgress.Load() != 0 {
+			w.lastProgress.Store(int64(time.Since(sessionEpoch)))
+		}
 	}
 	return n, err
 }
 
-func copyTCPHalf(counter *atomic.Uint64, results chan<- copyResult, dst, src *net.TCPConn) {
+func copyTCPHalf(counter *atomic.Uint64, results chan<- copyResult, dst, src *net.TCPConn, toTarget bool, lastProgress *atomic.Int64) {
 	buffer := tcpCopyBufferPool.Get().(*[]byte)
 	defer tcpCopyBufferPool.Put(buffer)
 
 	// TCPConn.WriteTo would bypass CopyBuffer's buffer and, because our
 	// counting writer cannot use splice, allocate another 32 KiB per direction.
 	// Hide WriterTo so every stream really uses the bounded pooled buffer.
-	_, err := io.CopyBuffer(countingTCPWriter{conn: dst, counter: counter}, struct{ io.Reader }{src}, *buffer)
-	_ = dst.CloseWrite()
-	results <- copyResult{err: err}
+	_, err := io.CopyBuffer(countingTCPWriter{conn: dst, counter: counter, lastProgress: lastProgress}, struct{ io.Reader }{src}, *buffer)
+	if err == nil {
+		_ = dst.CloseWrite()
+	}
+	results <- copyResult{err: err, toTarget: toTarget}
 }
 
 func meaningfulCopyError(err error) bool {
